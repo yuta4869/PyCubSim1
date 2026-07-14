@@ -12,6 +12,9 @@ python icub_pybullet/examples/interactive_control_panel.py --real-time
 
 Everything is controlled from the Sim's left-side Debug Parameters panel.
 
+The Sim starts with `vision source: synthetic eye` and `vision preview: on`, so the RGB and
+metric Depth windows open automatically. Use `--no-show-sensor-camera` to start without them.
+
 The `Robotics Control > Physics Server` tree is a PyBullet internal menu. It is not the pyCub control UI.
 
 ## Sim Controls
@@ -38,6 +41,25 @@ The `Robotics Control > Physics Server` tree is a PyBullet internal menu. It is 
 - `vision preview: off`
 
 The usual camera and joint controls are also in the same Debug Parameters panel.
+
+## Vision And VLM Flow
+
+1. `vision source` acquires an RGB frame from the synthetic eye or Mac camera.
+2. OpenCV organizes brightness, motion, edges, faces, and colored objects.
+3. `vision recognizer` produces a label, confidence, target position, and action hint.
+4. `vision action` converts that result into neck, torso, and arm targets.
+
+Recognizer choices:
+
+- `opencv`: fast local recognition only.
+- `local VLM`: Ollama `moondream:latest` only.
+- `API VLM`: OpenAI Responses API only; requires `OPENAI_API_KEY`.
+- `hybrid local` / `hybrid API`: uses VLM when it returns a usable result with confidence at least 0.35, otherwise falls back to OpenCV.
+
+OpenCV recognition runs every `--vision-every 15` control loops. VLM inference is intentionally
+slower and runs every `--vlm-every 90` recognition calls; the previous VLM result is reused between
+calls. Synthetic vision provides RGB and metric depth. A normal Mac webcam is monocular, so it
+provides RGB only and the Depth window closes when `vision source: webcam` is selected.
 
 ## Local OpenCV Preset
 

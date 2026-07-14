@@ -1020,8 +1020,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fixed-base", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
         "--show-sensor-camera",
-        action="store_true",
-        help="Start with the synthetic eye source and RGB/depth preview selected.",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Start with the synthetic eye source and RGB/depth preview selected (default: enabled).",
     )
     parser.add_argument("--sensor-eye", choices=["l_eye", "r_eye"], default="l_eye")
     parser.add_argument("--sensor-width", type=int, default=240)
