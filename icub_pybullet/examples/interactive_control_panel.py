@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import multiprocessing as mp
 import random
 import sys
 import time
@@ -32,13 +33,14 @@ from vision_action_pipeline import (
     OpenCVOrganizer,
     OpenCVRecognizer,
     Recognition,
-    annotate_debug,
     combine_recognition,
     ensure_ollama_running,
 )
 
 
 DEFAULT_UPDATE_HZ = 60.0
+VISION_RGB_WINDOW = "iCub vision RGB"
+VISION_DEPTH_WINDOW = "iCub vision depth"
 
 
 CAMERA_DEFAULTS = {
@@ -115,25 +117,29 @@ def joint_limits(robot_id: int, joint_id: int) -> tuple[float, float]:
     return lower, upper
 
 
-def set_joint(
+def apply_joint_targets(
     robot_id: int,
     joints: dict[str, int],
-    name: str,
-    target_rad: float,
+    limits: dict[str, tuple[float, float]],
+    targets: dict[str, float],
     velocity: float,
     force: float = 35.0,
 ) -> None:
-    joint_id = joints.get(name)
-    if joint_id is None:
+    names = [name for name in targets if name in joints]
+    if not names:
         return
-    lower, upper = joint_limits(robot_id, joint_id)
-    p.setJointMotorControl2(
+    joint_ids = [joints[name] for name in names]
+    positions = [clamp(targets[name], *limits[name]) for name in names]
+    position_gain = clamp(0.08 + 0.08 * velocity, 0.08, 0.35)
+    p.setJointMotorControlArray(
         robot_id,
-        joint_id,
+        joint_ids,
         p.POSITION_CONTROL,
-        targetPosition=clamp(target_rad, lower, upper),
-        force=force,
-        maxVelocity=velocity,
+        targetPositions=positions,
+        targetVelocities=[0.0] * len(joint_ids),
+        forces=[force] * len(joint_ids),
+        positionGains=[position_gain] * len(joint_ids),
+        velocityGains=[1.0] * len(joint_ids),
     )
 
 
@@ -142,6 +148,38 @@ def reset_pose(robot_id: int, joints: dict[str, int]) -> None:
         joint_id = joints.get(name)
         if joint_id is not None:
             p.resetJointState(robot_id, joint_id, math.radians(deg))
+
+
+def add_vision_scene(physics_client_id: int = 0) -> list[int]:
+    bodies: list[int] = []
+
+    def add_box(position: list[float], half_extents: list[float], color: list[float]) -> None:
+        collision = p.createCollisionShape(
+            p.GEOM_BOX,
+            halfExtents=half_extents,
+            physicsClientId=physics_client_id,
+        )
+        visual = p.createVisualShape(
+            p.GEOM_BOX,
+            halfExtents=half_extents,
+            rgbaColor=color,
+            physicsClientId=physics_client_id,
+        )
+        bodies.append(
+            p.createMultiBody(
+                baseMass=0.0,
+                baseCollisionShapeIndex=collision,
+                baseVisualShapeIndex=visual,
+                basePosition=position,
+                physicsClientId=physics_client_id,
+            )
+        )
+
+    add_box([-1.3, 0.0, 0.72], [0.48, 0.58, 0.04], [0.45, 0.48, 0.52, 1.0])
+    add_box([-1.08, -0.28, 0.90], [0.12, 0.12, 0.14], [0.9, 0.08, 0.06, 1.0])
+    add_box([-1.36, 0.0, 0.88], [0.11, 0.11, 0.12], [0.08, 0.75, 0.16, 1.0])
+    add_box([-1.62, 0.28, 0.91], [0.12, 0.12, 0.15], [0.05, 0.18, 0.9, 1.0])
+    return bodies
 
 
 def add_camera_controls() -> dict[str, int]:
@@ -203,6 +241,10 @@ def read_values(sliders: dict[str, int]) -> dict[str, float]:
     return {name: float(p.readUserDebugParameter(slider_id)) for name, slider_id in sliders.items()}
 
 
+def values_changed(previous: dict[str, float], current: dict[str, float], tolerance: float = 1e-4) -> bool:
+    return any(abs(current[name] - previous.get(name, current[name])) > tolerance for name in current)
+
+
 def apply_camera(robot_id: int, joints: dict[str, int], camera: dict[str, float]) -> None:
     target = [camera["target_x"], camera["target_y"], camera["target_z"]]
     if camera["follow_head"] >= 0.5 and "neck_yaw" in joints:
@@ -227,12 +269,13 @@ def sensor_pose(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     link_id = links.get(f"{preferred_eye}_pupil")
     local_forward = np.array([0.0, 0.0, 1.0])
-    local_up = np.array([0.0, 1.0, 0.0])
-    local_offset = np.array([0.0, 0.0, 0.0])
+    local_up = np.array([0.0, -1.0, 0.0])
+    local_offset = np.array([0.0, 0.0, 0.04])
 
     if link_id is None:
         link_id = links.get("head")
-        local_offset = np.array([0.0, 0.0, 0.08])
+        local_up = np.array([0.0, 1.0, 0.0])
+        local_offset = np.array([0.0, 0.0, 0.10])
 
     if link_id is None:
         base_pos, base_orn = p.getBasePositionAndOrientation(robot_id)
@@ -240,13 +283,345 @@ def sensor_pose(
         rot = rotation_matrix(base_orn)
     else:
         link_state = p.getLinkState(robot_id, link_id, computeForwardKinematics=True)
-        center = np.array(link_state[0], dtype=float)
-        rot = rotation_matrix(link_state[1])
+        center = np.array(link_state[4], dtype=float)
+        rot = rotation_matrix(link_state[5])
 
     eye = center + rot @ local_offset
     forward = rot @ local_forward
     up = rot @ local_up
     return eye, eye + forward, up
+
+
+def depth_colormap(depth_m: np.ndarray, near: float = 0.02, far: float = 5.0) -> np.ndarray:
+    import cv2
+
+    valid = np.isfinite(depth_m) & (depth_m > near) & (depth_m < far * 0.995)
+    if np.any(valid):
+        low = max(near, float(np.percentile(depth_m[valid], 2.0)))
+        high = min(far, float(np.percentile(depth_m[valid], 98.0)))
+        if high - low < 0.05:
+            high = min(far, low + 0.5)
+    else:
+        low, high = near, far
+
+    normalized = np.clip((depth_m - low) / max(1e-6, high - low), 0.0, 1.0)
+    gray = (255.0 * (1.0 - normalized)).astype(np.uint8)
+    colored = cv2.applyColorMap(gray, cv2.COLORMAP_TURBO)
+    colored[~np.isfinite(depth_m)] = 0
+    cv2.putText(
+        colored,
+        f"depth {low:.2f}-{high:.2f} m",
+        (8, 20),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.5,
+        (255, 255, 255),
+        1,
+        cv2.LINE_AA,
+    )
+    return colored
+
+
+def pump_cv_events() -> None:
+    import cv2
+
+    if hasattr(cv2, "pollKey"):
+        cv2.pollKey()
+    else:
+        cv2.waitKey(1)
+
+
+def camera_worker_main(shared_state, width: int, height: int) -> None:
+    import cv2
+
+    (
+        stop_flag,
+        command_sequence,
+        command_source,
+        command_preview,
+        command_camera_index,
+        command_pose,
+        result_sequence,
+        result_source,
+        result_length,
+        result_error_length,
+        result_buffer,
+        result_error_buffer,
+    ) = shared_state
+    client_id = p.connect(p.DIRECT)
+    p.setAdditionalSearchPath(pybullet_data.getDataPath(), physicsClientId=client_id)
+    p.loadURDF("plane.urdf", physicsClientId=client_id)
+    add_vision_scene(client_id)
+    webcam = None
+    webcam_index = -1
+    webcam_retry_after_s = 0.0
+    rgb_open = False
+    depth_open = False
+    last_command_sequence = -1
+
+    result_bytes = np.frombuffer(result_buffer, dtype=np.uint8)
+    error_bytes = np.frombuffer(result_error_buffer, dtype=np.uint8)
+
+    def publish_error(source: int, message: str) -> None:
+        encoded = message.encode("utf-8", errors="replace")[: len(error_bytes)]
+        error_bytes[:] = 0
+        if encoded:
+            error_bytes[: len(encoded)] = np.frombuffer(encoded, dtype=np.uint8)
+        result_source.value = source
+        result_length.value = 0
+        result_error_length.value = len(encoded)
+        result_sequence.value += 1
+
+    def publish_frame(source: int, frame_bgr: np.ndarray) -> None:
+        ok, encoded = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        if not ok:
+            publish_error(source, "Could not encode camera frame.")
+            return
+        flattened = encoded.reshape(-1)
+        if flattened.size > result_bytes.size:
+            publish_error(source, "Encoded camera frame exceeded the shared buffer.")
+            return
+        result_bytes[: flattened.size] = flattened
+        result_source.value = source
+        result_length.value = int(flattened.size)
+        result_error_length.value = 0
+        result_sequence.value += 1
+
+    def close_window(name: str, is_open: bool) -> bool:
+        if not is_open:
+            return False
+        try:
+            cv2.destroyWindow(name)
+        except Exception:
+            pass
+        return False
+
+    try:
+        while not stop_flag.value:
+            sequence = command_sequence.value
+            if sequence == last_command_sequence:
+                time.sleep(0.005)
+                continue
+            last_command_sequence = sequence
+            source_code = command_source.value
+            show_preview = bool(command_preview.value)
+
+            if source_code == 0:
+                if webcam is not None:
+                    webcam.release()
+                    webcam = None
+                rgb_open = close_window(VISION_RGB_WINDOW, rgb_open)
+                depth_open = close_window(VISION_DEPTH_WINDOW, depth_open)
+                continue
+            if not show_preview:
+                rgb_open = close_window(VISION_RGB_WINDOW, rgb_open)
+                depth_open = close_window(VISION_DEPTH_WINDOW, depth_open)
+
+            camera_index = command_camera_index.value
+            frame_bgr = None
+            depth_m = None
+            error = ""
+
+            if source_code == 1:
+                if webcam_index != camera_index and webcam is not None:
+                    webcam.release()
+                    webcam = None
+                webcam_index = camera_index
+                now = time.monotonic()
+                if webcam is None and now >= webcam_retry_after_s:
+                    if sys.platform == "darwin":
+                        webcam = cv2.VideoCapture(camera_index, cv2.CAP_AVFOUNDATION)
+                    else:
+                        webcam = cv2.VideoCapture(camera_index)
+                    if not webcam.isOpened() and sys.platform == "darwin":
+                        webcam.release()
+                        webcam = cv2.VideoCapture(camera_index)
+                    webcam.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+                    webcam.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+                    webcam.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                    if not webcam.isOpened():
+                        webcam.release()
+                        webcam = None
+                        webcam_retry_after_s = now + 3.0
+                if webcam is None:
+                    error = f"Webcam {camera_index} unavailable. Check macOS Privacy > Camera permission."
+                else:
+                    ok, frame_bgr = webcam.read()
+                    if not ok:
+                        error = f"Webcam {camera_index} opened but returned no frame."
+            else:
+                if webcam is not None:
+                    webcam.release()
+                    webcam = None
+                pose = list(command_pose)
+                eye = pose[0:3]
+                target = pose[3:6]
+                up = pose[6:9]
+                view = p.computeViewMatrix(eye, target, up)
+                projection = p.computeProjectionMatrixFOV(
+                    fov=70.0,
+                    aspect=float(width) / float(height),
+                    nearVal=0.02,
+                    farVal=5.0,
+                )
+                _, _, rgba, depth, _ = p.getCameraImage(
+                    width,
+                    height,
+                    viewMatrix=view,
+                    projectionMatrix=projection,
+                    renderer=p.ER_TINY_RENDERER,
+                    physicsClientId=client_id,
+                )
+                rgb = np.asarray(rgba, dtype=np.uint8).reshape(height, width, 4)[:, :, :3]
+                frame_bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                depth_buffer = np.asarray(depth, dtype=np.float32).reshape(height, width)
+                depth_m = 5.0 * 0.02 / (5.0 - (5.0 - 0.02) * depth_buffer)
+
+            if show_preview:
+                if frame_bgr is not None:
+                    cv2.imshow(VISION_RGB_WINDOW, frame_bgr)
+                    rgb_open = True
+                else:
+                    message = np.full((max(180, height), max(320, width), 3), 28, dtype=np.uint8)
+                    cv2.putText(
+                        message,
+                        "Camera preview unavailable",
+                        (18, 42),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.7,
+                        (80, 180, 255),
+                        2,
+                    )
+                    cv2.putText(
+                        message,
+                        error[:80],
+                        (18, 78),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.45,
+                        (235, 235, 235),
+                        1,
+                    )
+                    cv2.imshow(VISION_RGB_WINDOW, message)
+                    rgb_open = True
+                if depth_m is not None:
+                    cv2.imshow(VISION_DEPTH_WINDOW, depth_colormap(depth_m))
+                    depth_open = True
+                else:
+                    depth_open = close_window(VISION_DEPTH_WINDOW, depth_open)
+                cv2.waitKey(1)
+            else:
+                rgb_open = close_window(VISION_RGB_WINDOW, rgb_open)
+                depth_open = close_window(VISION_DEPTH_WINDOW, depth_open)
+
+            if frame_bgr is None:
+                publish_error(source_code, error)
+                continue
+            publish_frame(source_code, frame_bgr)
+    finally:
+        if webcam is not None:
+            webcam.release()
+        cv2.destroyAllWindows()
+        if p.isConnected(client_id):
+            p.disconnect(client_id)
+
+
+class VisionCaptureWorker:
+    SOURCE_CODES = {"webcam": 1, "synthetic": 2}
+
+    def __init__(self, width: int, height: int) -> None:
+        context = mp.get_context("spawn")
+        self.stop_flag = context.Value("i", 0, lock=False)
+        self.command_sequence = context.Value("q", 0, lock=False)
+        self.command_source = context.Value("i", 0, lock=False)
+        self.command_preview = context.Value("i", 0, lock=False)
+        self.command_camera_index = context.Value("i", 0, lock=False)
+        self.command_pose = context.Array("d", 9, lock=False)
+        self.result_sequence = context.Value("q", 0, lock=False)
+        self.result_source = context.Value("i", 0, lock=False)
+        self.result_length = context.Value("i", 0, lock=False)
+        self.result_error_length = context.Value("i", 0, lock=False)
+        self.result_buffer = context.Array("B", width * height * 3, lock=False)
+        self.result_error_buffer = context.Array("B", 256, lock=False)
+        self.shared_state = (
+            self.stop_flag,
+            self.command_sequence,
+            self.command_source,
+            self.command_preview,
+            self.command_camera_index,
+            self.command_pose,
+            self.result_sequence,
+            self.result_source,
+            self.result_length,
+            self.result_error_length,
+            self.result_buffer,
+            self.result_error_buffer,
+        )
+        self.process = context.Process(
+            target=camera_worker_main,
+            args=(self.shared_state, width, height),
+            daemon=True,
+        )
+        self.process.start()
+        self.last_result_sequence = 0
+        self.last_error = ""
+
+    def request(
+        self,
+        source: str,
+        show_preview: bool,
+        width: int,
+        height: int,
+        camera_index: int,
+        pose=None,
+    ) -> None:
+        del width, height
+        self.command_source.value = self.SOURCE_CODES[source]
+        self.command_preview.value = int(show_preview)
+        self.command_camera_index.value = camera_index
+        if pose is not None:
+            flattened_pose = [coordinate for vector in pose for coordinate in vector]
+            self.command_pose[:] = flattened_pose
+        self.command_sequence.value += 1
+
+    def hide(self) -> None:
+        self.command_preview.value = 0
+        self.command_sequence.value += 1
+
+    def turn_off(self) -> None:
+        self.command_source.value = 0
+        self.command_preview.value = 0
+        self.command_sequence.value += 1
+
+    def latest(self, expected_source: str) -> FramePacket | None:
+        import cv2
+
+        sequence = self.result_sequence.value
+        if sequence == self.last_result_sequence:
+            return None
+        self.last_result_sequence = sequence
+        expected_code = self.SOURCE_CODES[expected_source]
+        if self.result_source.value != expected_code:
+            return None
+        error_length = self.result_error_length.value
+        if error_length > 0:
+            error_view = np.frombuffer(self.result_error_buffer, dtype=np.uint8, count=error_length)
+            self.last_error = error_view.tobytes().decode("utf-8", errors="replace")
+            return None
+        length = self.result_length.value
+        if length <= 0:
+            return None
+        encoded = np.frombuffer(self.result_buffer, dtype=np.uint8, count=length).copy()
+        frame = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+        if frame is None:
+            return None
+        self.last_error = ""
+        return FramePacket(frame_bgr=frame, timestamp_s=time.time(), source=expected_source)
+
+    def close(self) -> None:
+        self.stop_flag.value = 1
+        self.process.join(timeout=2.0)
+        if self.process.is_alive():
+            self.process.terminate()
+            self.process.join(timeout=1.0)
 
 
 def draw_sensor_camera(
@@ -279,13 +654,11 @@ def draw_sensor_camera(
     rgb = np.asarray(rgba, dtype=np.uint8).reshape(height, width, 4)[:, :, :3]
     depth_buffer = np.asarray(depth, dtype=np.float32).reshape(height, width)
     metric_depth = far * near / (far - (far - near) * depth_buffer)
-    depth_display = np.clip(metric_depth / 2.0, 0.0, 1.0)
-    depth_display = (255 - (255 * depth_display)).astype(np.uint8)
-    depth_display = cv2.applyColorMap(depth_display, cv2.COLORMAP_TURBO)
+    depth_display = depth_colormap(metric_depth, near, far)
 
     cv2.imshow("iCub sensor RGB", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
     cv2.imshow("iCub sensor depth", depth_display)
-    cv2.waitKey(1)
+    pump_cv_events()
 
 
 def capture_sensor_frame(
@@ -296,6 +669,7 @@ def capture_sensor_frame(
     height: int,
     near: float = 0.02,
     far: float = 5.0,
+    render_client_id: int | None = None,
 ) -> FramePacket:
     import cv2
 
@@ -307,12 +681,14 @@ def capture_sensor_frame(
         nearVal=near,
         farVal=far,
     )
+    renderer = p.ER_TINY_RENDERER if render_client_id is not None else p.ER_BULLET_HARDWARE_OPENGL
     _, _, rgba, depth, _ = p.getCameraImage(
         width,
         height,
         viewMatrix=view,
         projectionMatrix=projection,
-        renderer=p.ER_BULLET_HARDWARE_OPENGL,
+        renderer=renderer,
+        physicsClientId=0 if render_client_id is None else render_client_id,
     )
     rgb = np.asarray(rgba, dtype=np.uint8).reshape(height, width, 4)[:, :, :3]
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
@@ -321,7 +697,13 @@ def capture_sensor_frame(
     return FramePacket(frame_bgr=bgr, depth_m=depth_m, timestamp_s=time.time(), source=f"synthetic:{preferred_eye}")
 
 
-def apply_action_command(robot_id: int, joints: dict[str, int], command, enabled: bool) -> None:
+def apply_action_command(
+    robot_id: int,
+    joints: dict[str, int],
+    limits: dict[str, tuple[float, float]],
+    command,
+    enabled: bool,
+) -> None:
     if not enabled:
         return
     mapping = {
@@ -336,8 +718,7 @@ def apply_action_command(robot_id: int, joints: dict[str, int], command, enabled
         "l_shoulder_roll": command.l_shoulder_roll,
         "l_elbow": command.l_elbow,
     }
-    for name, target in mapping.items():
-        set_joint(robot_id, joints, name, target, command.speed)
+    apply_joint_targets(robot_id, joints, limits, mapping, command.speed)
 
 
 class SimVisionController:
@@ -359,46 +740,58 @@ class SimVisionController:
         2: "reach",
         3: "none",
     }
+    PREVIEW_LABELS = {
+        0: "off",
+        1: "on",
+    }
 
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
-        self.source_buttons = DebugButtonGroup("vision source", self.SOURCE_LABELS, 0)
+        initial_source = 2 if args.show_sensor_camera else 0
+        self.source_buttons = DebugButtonGroup("vision source", self.SOURCE_LABELS, initial_source)
         self.recognizer_buttons = DebugButtonGroup("vision recognizer", self.RECOGNIZER_LABELS, 0)
         self.action_buttons = DebugButtonGroup("vision action", self.ACTION_LABELS, 1)
-        self.webcam = None
+        self.preview_buttons = DebugButtonGroup("vision preview", self.PREVIEW_LABELS, int(args.show_vision_debug))
+        self.capture_worker = None
         self.organizer = OpenCVOrganizer()
         self.opencv_recognizer = OpenCVRecognizer()
         self.local_vlm = None
         self.api_vlm = None
         self.last_recognition = Recognition("nothing", 0.0, None, None, "idle", "none", "")
+        self.last_packet = None
+        self.current_source_mode = 0
+        self.current_recognizer_mode = 0
+        self.current_action_mode = 1
+        self.current_preview_mode = int(args.show_vision_debug)
+        self.vision_active = True
+        self.pending_action = None
+        self.last_action_key = None
+        self.action_generators = {
+            value: ActionGenerator(self._action_model(value), seed=args.random_seed)
+            for value in self.ACTION_LABELS
+        }
 
     def close(self) -> None:
-        if self.webcam is not None:
-            self.webcam.release()
-            self.webcam = None
-        try:
-            import cv2
+        if self.capture_worker is not None:
+            self.capture_worker.close()
+            self.capture_worker = None
 
-            cv2.destroyWindow("pyCub sim vision")
-        except Exception:
-            pass
+    def _worker(self) -> VisionCaptureWorker:
+        if self.capture_worker is None:
+            self.capture_worker = VisionCaptureWorker(self.args.vision_width, self.args.vision_height)
+        return self.capture_worker
 
-    def _read_webcam(self) -> FramePacket | None:
-        import cv2
-
-        if self.webcam is None:
-            self.webcam = cv2.VideoCapture(self.args.camera_index)
-            self.webcam.set(cv2.CAP_PROP_FRAME_WIDTH, self.args.vision_width)
-            self.webcam.set(cv2.CAP_PROP_FRAME_HEIGHT, self.args.vision_height)
-            if not self.webcam.isOpened():
-                print(f"Could not open webcam index {self.args.camera_index}.")
-                self.webcam.release()
-                self.webcam = None
-                return None
-        ok, frame = self.webcam.read()
-        if not ok:
-            return None
-        return FramePacket(frame_bgr=frame, timestamp_s=time.time(), source=f"webcam:{self.args.camera_index}")
+    def apply_pending_action(
+        self,
+        robot_id: int,
+        joints: dict[str, int],
+        limits: dict[str, tuple[float, float]],
+    ) -> None:
+        if self.pending_action is None:
+            return
+        command, enabled = self.pending_action
+        self.pending_action = None
+        apply_action_command(robot_id, joints, limits, command, enabled)
 
     def _recognizer_mode(self, value: int) -> str:
         return {
@@ -429,56 +822,118 @@ class SimVisionController:
     def _action_model(self, value: int) -> str:
         return {0: "reactive", 1: "social", 2: "reach", 3: "none"}.get(value, "reactive")
 
-    def update(self, robot_id: int, joints: dict[str, int], links: dict[str, int], t_s: float, step: int) -> str:
-        source_mode = self.source_buttons.update()
-        recognizer_mode_id = self.recognizer_buttons.update()
-        action_mode_id = self.action_buttons.update()
-
-        if source_mode == 0 or step % max(1, self.args.vision_every) != 0:
-            return self.last_recognition.label
-
-        if source_mode != 1 and self.webcam is not None:
-            self.webcam.release()
-            self.webcam = None
-
-        if source_mode == 1:
-            packet = self._read_webcam()
+    def update(
+        self,
+        robot_id: int,
+        joints: dict[str, int],
+        limits: dict[str, tuple[float, float]],
+        links: dict[str, int],
+        t_s: float,
+        step: int,
+        vision_enabled: bool = True,
+        poll_controls: bool = True,
+    ) -> str:
+        if poll_controls:
+            source_mode = self.source_buttons.update()
+            recognizer_mode_id = self.recognizer_buttons.update()
+            action_mode_id = self.action_buttons.update()
+            preview_mode = self.preview_buttons.update()
+            self.current_recognizer_mode = recognizer_mode_id
+            self.current_action_mode = action_mode_id
         else:
-            packet = capture_sensor_frame(
-                robot_id,
-                links,
-                self.args.sensor_eye,
+            source_mode = self.current_source_mode
+            recognizer_mode_id = self.current_recognizer_mode
+            action_mode_id = self.current_action_mode
+            preview_mode = self.current_preview_mode
+
+        source_changed = source_mode != self.current_source_mode
+        preview_changed = preview_mode != self.current_preview_mode
+        was_active = self.vision_active
+        became_active = vision_enabled and not was_active
+        became_inactive = not vision_enabled and was_active
+        self.current_source_mode = source_mode
+        self.current_preview_mode = preview_mode
+        self.vision_active = vision_enabled
+
+        if not vision_enabled:
+            self.last_packet = None
+            if self.capture_worker is not None and (became_inactive or source_changed):
+                self.capture_worker.turn_off()
+            return "off (random mode)"
+
+        if source_mode == 0:
+            self.last_packet = None
+            if self.capture_worker is not None and (source_changed or became_active):
+                self.capture_worker.turn_off()
+            return "off"
+
+        worker = self._worker()
+        if preview_mode == 0 and preview_changed:
+            worker.hide()
+
+        if source_changed:
+            self.last_packet = None
+            self.last_recognition = Recognition("nothing", 0.0, None, None, "idle", "none", "")
+            self.last_action_key = None
+
+        preview_due = preview_mode == 1 and (
+            source_changed or preview_changed or became_active or step % max(1, self.args.preview_every) == 0
+        )
+        recognition_due = source_changed or became_active or step % max(1, self.args.vision_every) == 0
+        capture_due = preview_due or recognition_due
+
+        if capture_due:
+            source = "webcam" if source_mode == 1 else "synthetic"
+            pose = None
+            if source == "synthetic":
+                eye, target, up = sensor_pose(robot_id, links, self.args.sensor_eye)
+                pose = (eye.tolist(), target.tolist(), up.tolist())
+            worker.request(
+                source,
+                preview_mode == 1,
                 self.args.vision_width,
                 self.args.vision_height,
+                self.args.camera_index,
+                pose,
             )
+
+        source = "webcam" if source_mode == 1 else "synthetic"
+        latest_packet = worker.latest(source)
+        if latest_packet is not None:
+            self.last_packet = latest_packet
+        packet = self.last_packet
         if packet is None:
-            return "no frame"
+            return worker.last_error or "waiting for camera"
 
-        info = self.organizer.organize(packet)
-        local = self.opencv_recognizer.recognize(info)
-        vlm = Recognition()
-        recognizer_mode = self._recognizer_mode(recognizer_mode_id)
-        if recognizer_mode in {"vlm", "hybrid"}:
-            try:
-                vlm_recognizer = self._vlm_for(recognizer_mode_id)
-                if vlm_recognizer is not None:
-                    vlm = vlm_recognizer.recognize(packet, local)
-            except Exception as exc:
-                vlm = Recognition("vlm_error", 0.0, None, None, "idle", "vlm", str(exc))
+        if recognition_due or self.last_recognition.source == "none":
+            info = self.organizer.organize(packet)
+            local = self.opencv_recognizer.recognize(info)
+            vlm = Recognition()
+            recognizer_mode = self._recognizer_mode(recognizer_mode_id)
+            if recognizer_mode in {"vlm", "hybrid"}:
+                try:
+                    vlm_recognizer = self._vlm_for(recognizer_mode_id)
+                    if vlm_recognizer is not None:
+                        vlm = vlm_recognizer.recognize(packet, local)
+                except Exception as exc:
+                    vlm = Recognition("vlm_error", 0.0, None, None, "idle", "vlm", str(exc))
 
-        rec = combine_recognition(recognizer_mode, local, vlm)
-        self.last_recognition = rec
-        action_model = self._action_model(action_mode_id)
-        command = ActionGenerator(action_model, seed=self.args.random_seed).command(rec, t_s)
-        apply_action_command(robot_id, joints, command, action_model != "none")
-
-        if self.args.show_vision_debug:
-            import cv2
-
-            debug = annotate_debug(packet.frame_bgr, info, rec, action_model != "none")
-            cv2.imshow("pyCub sim vision", debug)
-            cv2.waitKey(1)
-        return rec.label
+            rec = combine_recognition(recognizer_mode, local, vlm)
+            self.last_recognition = rec
+            action_model = self._action_model(action_mode_id)
+            action_key = (
+                action_mode_id,
+                rec.label,
+                rec.action_hint,
+                None if rec.target_x is None else round(rec.target_x / 0.05),
+                None if rec.target_y is None else round(rec.target_y / 0.05),
+                round(rec.confidence / 0.1),
+            )
+            if action_key != self.last_action_key:
+                command = self.action_generators[action_mode_id].command(rec, t_s)
+                self.pending_action = (command, action_model != "none")
+                self.last_action_key = action_key
+        return self.last_recognition.label
 
 
 def manual_targets(joint_values_deg: dict[str, float]) -> dict[str, float]:
@@ -558,31 +1013,34 @@ def parse_args() -> argparse.Namespace:
         default="simple",
         help="Robot URDF to load from the official icub_pybullet package.",
     )
-    parser.add_argument("--real-time", action="store_true", help="Sleep between simulation steps.")
+    parser.add_argument("--real-time", action="store_true", help="Use PyBullet's real-time physics server.")
     parser.add_argument("--update-hz", type=float, default=DEFAULT_UPDATE_HZ, help="Simulation/control update rate.")
     parser.add_argument("--fixed-base", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
         "--show-sensor-camera",
         action="store_true",
-        help="Show updating OpenCV RGB/depth windows from the robot head or eye link.",
+        help="Start with the synthetic eye source and RGB/depth preview selected.",
     )
     parser.add_argument("--sensor-eye", choices=["l_eye", "r_eye"], default="l_eye")
     parser.add_argument("--sensor-width", type=int, default=240)
     parser.add_argument("--sensor-height", type=int, default=180)
     parser.add_argument("--sensor-every", type=int, default=12, help="Render sensor view every N simulation steps.")
-    parser.add_argument("--camera-every", type=int, default=4, help="Update the PyBullet view camera every N steps.")
+    parser.add_argument("--camera-every", type=int, default=4, help="Poll changed PyBullet view controls every N steps.")
+    parser.add_argument("--control-every", type=int, default=12, help="Poll behavior and vision controls every N steps.")
     parser.add_argument("--random-seed", type=int, default=7)
     parser.add_argument("--initial-mode", type=int, choices=range(0, 6), default=0)
     parser.add_argument("--camera-index", type=int, default=0)
     parser.add_argument("--vision-width", type=int, default=320)
     parser.add_argument("--vision-height", type=int, default=240)
     parser.add_argument("--vision-every", type=int, default=15)
-    parser.add_argument("--show-vision-debug", action="store_true")
+    parser.add_argument("--preview-every", type=int, default=6)
+    parser.add_argument("--show-vision-debug", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--vlm-every", type=int, default=90)
     parser.add_argument("--local-vlm-model", default="moondream:latest")
     parser.add_argument("--vlm-model", default="gpt-5.5")
     parser.add_argument("--ollama-url", default="http://127.0.0.1:11434")
     parser.add_argument("--ollama-auto-start", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--max-runtime-s", type=float, default=0.0, help="0 runs until the Sim window is closed.")
     return parser.parse_args()
 
 
@@ -593,12 +1051,14 @@ def main() -> None:
     urdf_path = root / "iCub" / f"{args.urdf}.urdf"
 
     p.connect(p.GUI)
+    p.configureDebugVisualizer(p.COV_ENABLE_RENDERING, 0)
     p.setAdditionalSearchPath(pybullet_data.getDataPath())
     p.configureDebugVisualizer(p.COV_ENABLE_GUI, 1)
     p.setGravity(0.0, 0.0, -9.81)
     p.setTimeStep(dt_s)
 
     p.loadURDF("plane.urdf")
+    add_vision_scene()
     robot_id = p.loadURDF(
         str(urdf_path),
         basePosition=[0.0, 0.0, 0.8],
@@ -606,6 +1066,7 @@ def main() -> None:
         useFixedBase=args.fixed_base,
     )
     joints = joint_name_map(robot_id)
+    limits = {name: joint_limits(robot_id, joint_id) for name, joint_id in joints.items()}
     links = link_name_map(robot_id)
     reset_pose(robot_id, joints)
 
@@ -614,7 +1075,13 @@ def main() -> None:
     joint_sliders = add_joint_controls(robot_id, joints)
     behavior_buttons = DebugButtonGroup("behavior", BEHAVIOR_LABELS, args.initial_mode)
     vision_controller = SimVisionController(args)
-    status_text_id = None
+    p.configureDebugVisualizer(p.COV_ENABLE_RENDERING, 1)
+    camera_values = dict(CAMERA_DEFAULTS)
+    behavior_values = {"speed": 1.0, "intensity": 0.4, "base_tilt": 0.0, "reset": 0.0}
+    joint_values = dict(MANUAL_JOINTS_DEG)
+    mode = args.initial_mode
+    apply_camera(robot_id, joints, camera_values)
+    p.setRealTimeSimulation(1 if args.real_time else 0)
 
     print("Interactive pyCub control panel")
     print(f"URDF: {urdf_path}")
@@ -622,28 +1089,39 @@ def main() -> None:
     print("Use the PyBullet debug sliders on the left side of the GUI.")
 
     previous_reset = 0.0
+    previous_base_tilt = 0.0
     random_behavior = RandomBehavior(args.random_seed)
+    last_behavior_targets = manual_targets(joint_values)
+    last_behavior_update_s = 0.0
     step = 0
+    simulation_started_s = time.perf_counter()
+    control_elapsed_s = 0.0
     try:
         while p.isConnected():
-            t_s = step * dt_s
-            camera_values = read_values(camera_sliders)
-            behavior_values = read_values(behavior_sliders)
-            joint_values = read_values(joint_sliders)
+            t_s = time.perf_counter() - simulation_started_s
+            vision_controller.apply_pending_action(robot_id, joints, limits)
+            control_due = step % max(1, args.control_every) == 0
+            if control_due:
+                mode = behavior_buttons.update()
+                behavior_values = read_values(behavior_sliders)
+                if mode == 0:
+                    joint_values = read_values(joint_sliders)
 
             reset_value = behavior_values["reset"]
             if reset_value >= 0.5 and previous_reset < 0.5:
                 reset_pose(robot_id, joints)
             previous_reset = reset_value
 
-            pitch_rad = math.radians(behavior_values["base_tilt"])
-            p.resetBasePositionAndOrientation(
-                robot_id,
-                [0.0, 0.0, 0.8],
-                p.getQuaternionFromEuler([0.0, pitch_rad, 0.0]),
-            )
+            base_tilt = behavior_values["base_tilt"]
+            if abs(base_tilt - previous_base_tilt) > 1e-4:
+                pitch_rad = math.radians(base_tilt)
+                p.resetBasePositionAndOrientation(
+                    robot_id,
+                    [0.0, 0.0, 0.8],
+                    p.getQuaternionFromEuler([0.0, pitch_rad, 0.0]),
+                )
+                previous_base_tilt = base_tilt
 
-            mode = behavior_buttons.update()
             targets = behavior_targets(
                 mode,
                 t_s,
@@ -653,46 +1131,41 @@ def main() -> None:
                 random_behavior,
             )
             max_velocity = 0.45 + 1.8 * behavior_values["speed"]
-            for name, target_rad in targets.items():
-                set_joint(robot_id, joints, name, target_rad, max_velocity)
+            behavior_changed = values_changed(last_behavior_targets, targets, tolerance=math.radians(0.1))
+            animated_due = mode != 0 and t_s - last_behavior_update_s >= 1.0 / 30.0
+            if (mode == 0 and behavior_changed) or animated_due:
+                apply_joint_targets(robot_id, joints, limits, targets, max_velocity)
+                last_behavior_targets = dict(targets)
+                last_behavior_update_s = t_s
 
             if step % max(1, args.camera_every) == 0:
-                apply_camera(robot_id, joints, camera_values)
-            if args.show_sensor_camera and mode != 5 and step % max(1, args.sensor_every) == 0:
-                draw_sensor_camera(
-                    robot_id,
-                    links,
-                    args.sensor_eye,
-                    args.sensor_width,
-                    args.sensor_height,
-                )
-            vision_label = vision_controller.update(robot_id, joints, links, t_s, step)
-            if step % max(1, args.camera_every) == 0:
-                status = (
-                    f"behavior: {mode} {BEHAVIOR_LABELS[mode]} | "
-                    f"vision: {vision_label}"
-                )
-                if status_text_id is not None:
-                    p.removeUserDebugItem(status_text_id)
-                status_text_id = p.addUserDebugText(
-                    status,
-                    [0.0, -0.75, 1.65],
-                    textColorRGB=[0.05, 0.05, 0.05],
-                    textSize=1.25,
-                    lifeTime=0,
-                )
-            p.stepSimulation()
-            if args.real_time:
-                time.sleep(dt_s)
+                new_camera_values = read_values(camera_sliders)
+                if values_changed(camera_values, new_camera_values) or new_camera_values["follow_head"] >= 0.5:
+                    apply_camera(robot_id, joints, new_camera_values)
+                camera_values = new_camera_values
+
+            vision_controller.update(
+                robot_id,
+                joints,
+                limits,
+                links,
+                t_s,
+                step,
+                vision_enabled=mode != 5,
+                poll_controls=control_due,
+            )
+            if not args.real_time:
+                p.stepSimulation()
             step += 1
+            if args.max_runtime_s > 0.0 and t_s >= args.max_runtime_s:
+                break
     finally:
+        control_elapsed_s = time.perf_counter() - simulation_started_s
         vision_controller.close()
-        if args.show_sensor_camera:
-            import cv2
-
-            cv2.destroyAllWindows()
         if p.isConnected():
             p.disconnect()
+    if step > 0 and control_elapsed_s > 0.0:
+        print(f"Average Sim control rate: {step / control_elapsed_s:.1f} Hz")
 
 
 if __name__ == "__main__":

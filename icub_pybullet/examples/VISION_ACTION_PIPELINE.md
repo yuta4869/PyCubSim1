@@ -34,6 +34,8 @@ The `Robotics Control > Physics Server` tree is a PyBullet internal menu. It is 
 - `vision action: social`
 - `vision action: reach`
 - `vision action: none`
+- `vision preview: on`
+- `vision preview: off`
 
 The usual camera and joint controls are also in the same Debug Parameters panel.
 
@@ -44,8 +46,10 @@ Click these buttons in the Sim:
 - `vision source: webcam`
 - `vision recognizer: opencv`
 - `vision action: social`
+- `vision preview: on`
 
 This uses the PC camera, extracts face/color/motion features, recognizes a salient target, and turns the robot's head/body toward it.
+On macOS, allow Camera access for the application used to launch Python in System Settings > Privacy & Security > Camera.
 
 ## Local VLM
 
@@ -85,7 +89,7 @@ Then click:
 
 ## Synthetic Camera
 
-Click `vision source: synthetic eye`.
+Click `vision source: synthetic eye` and keep `vision preview: on` selected. The RGB and metric Depth windows use the same rendered frame, and the default scene includes red, green, and blue targets in front of the robot.
 
 For true eye links:
 
@@ -97,21 +101,19 @@ python icub_pybullet/examples/interactive_control_panel.py --real-time --urdf fu
 
 ## Random Autonomous Mode
 
-Click:
-
-- `behavior: 5 random autonomous`
-- `vision source: off`
-
-In random mode, the optional sensor camera display is intentionally not updated.
+Click `behavior: 5 random autonomous`. Camera acquisition, recognition, VLM calls, and preview windows are automatically suspended until another behavior is selected.
 
 ## Performance Notes
 
 The slow parts are camera rendering, VLM calls, and high-frequency Python control loops. Defaults are reduced to practical rates:
 
 - `--update-hz 60`
-- `--sensor-every 12`
-- `--camera-every 4`
+- `--camera-every 4` (about 20-25 camera-control polls per second on the tested Mac)
+- `--control-every 12` (about 7-10 behavior-control polls per second)
+- `--preview-every 6`
 - `--vision-every 15`
+
+The main view camera is only updated after a slider value changes. On macOS, the Sim uses PyBullet's real-time Physics Server without Python `sleep`, because sleeping between Debug Parameter reads causes long Metal GUI synchronization stalls.
 
 For a lighter run:
 

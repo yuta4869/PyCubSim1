@@ -258,19 +258,20 @@ class SyntheticSensorSource:
     def _pose(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         link_id = self.robot.links.get(f"{self.eye}_pupil")
         local_forward = np.array([0.0, 0.0, 1.0])
-        local_up = np.array([0.0, 1.0, 0.0])
-        local_offset = np.array([0.0, 0.0, 0.0])
+        local_up = np.array([0.0, -1.0, 0.0])
+        local_offset = np.array([0.0, 0.0, 0.04])
         if link_id is None:
             link_id = self.robot.links.get("head")
-            local_offset = np.array([0.0, 0.0, 0.08])
+            local_up = np.array([0.0, 1.0, 0.0])
+            local_offset = np.array([0.0, 0.0, 0.10])
         if link_id is None:
             base_pos, base_orn = p.getBasePositionAndOrientation(self.robot.robot_id)
             center = np.array(base_pos, dtype=float) + np.array([0.0, 0.0, 1.2])
             rot = rotation_matrix(base_orn)
         else:
             link_state = p.getLinkState(self.robot.robot_id, link_id, computeForwardKinematics=True)
-            center = np.array(link_state[0], dtype=float)
-            rot = rotation_matrix(link_state[1])
+            center = np.array(link_state[4], dtype=float)
+            rot = rotation_matrix(link_state[5])
         eye_pos = center + rot @ local_offset
         return eye_pos, eye_pos + rot @ local_forward, rot @ local_up
 
