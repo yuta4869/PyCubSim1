@@ -74,6 +74,7 @@ class Blob:
     area: float
     confidence: float
     box: tuple[int, int, int, int]
+    distance_m: Optional[float] = None
 
 
 @dataclass
@@ -98,6 +99,7 @@ class Recognition:
     action_hint: str = "idle"
     source: str = "none"
     summary: str = ""
+    distance_m: Optional[float] = None
 
 
 @dataclass
@@ -307,6 +309,9 @@ class OpenCVOrganizer:
         cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
         self.face_cascade = cv2.CascadeClassifier(str(cascade_path)) if cascade_path.exists() else None
 
+    def reset(self) -> None:
+        self.previous_gray = None
+
     def organize(self, packet: FramePacket) -> OrganizedInfo:
         frame = packet.frame_bgr
         height, width = frame.shape[:2]
@@ -333,7 +338,7 @@ class OpenCVOrganizer:
                 cv2.rectangle(debug, (x, y), (x + w, y + h), (60, 220, 60), 2)
                 cv2.putText(debug, "face", (x, max(20, y - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (60, 220, 60), 1)
 
-        color_blobs = self._color_blobs(frame, debug)
+        color_blobs = self._color_blobs(frame, debug, packet.depth_m)
         return OrganizedInfo(
             width=width,
             height=height,
@@ -345,7 +350,21 @@ class OpenCVOrganizer:
             debug_frame=debug,
         )
 
-    def _color_blobs(self, frame: np.ndarray, debug: np.ndarray) -> list[Blob]:
+    @staticmethod
+    def _target_distance(depth_m: Optional[np.ndarray], target_mask: np.ndarray) -> Optional[float]:
+        if depth_m is None or depth_m.shape != target_mask.shape:
+            return None
+        valid = (target_mask > 0) & np.isfinite(depth_m) & (depth_m > 0.02) & (depth_m < 4.95)
+        if not np.any(valid):
+            return None
+        return float(np.median(depth_m[valid]))
+
+    def _color_blobs(
+        self,
+        frame: np.ndarray,
+        debug: np.ndarray,
+        depth_m: Optional[np.ndarray],
+    ) -> list[Blob]:
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
         masks = {
             "red": (
@@ -376,9 +395,21 @@ class OpenCVOrganizer:
             cx = moments["m10"] / moments["m00"]
             cy = moments["m01"] / moments["m00"]
             confidence = clamp(area / float(max(1, width * height)) * 20.0, 0.1, 1.0)
-            blobs.append(Blob(f"{label}_object", cx, cy, area, confidence, (x, y, w, h)))
+            target_mask = np.zeros_like(mask)
+            cv2.drawContours(target_mask, [contour], -1, 255, thickness=cv2.FILLED)
+            distance_m = self._target_distance(depth_m, target_mask)
+            blobs.append(Blob(f"{label}_object", cx, cy, area, confidence, (x, y, w, h), distance_m))
             cv2.rectangle(debug, (x, y), (x + w, y + h), draw_color[label], 2)
-            cv2.putText(debug, label, (x, max(20, y - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, draw_color[label], 1)
+            distance_label = "" if distance_m is None else f" {distance_m:.2f}m"
+            cv2.putText(
+                debug,
+                f"{label}{distance_label}",
+                (x, max(20, y - 6)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                draw_color[label],
+                1,
+            )
         return blobs
 
 
@@ -426,7 +457,19 @@ class OpenCVRecognizer:
         if info.color_blobs:
             blob = max(info.color_blobs, key=lambda b: b.confidence)
             tx, ty = normalized_center(blob.center_x, blob.center_y, info.width, info.height)
-            return Recognition(blob.label, blob.confidence, tx, ty, "reach_or_look", "opencv", "colored object detected")
+            summary = "colored object detected"
+            if blob.distance_m is not None:
+                summary += f" at {blob.distance_m:.2f} m"
+            return Recognition(
+                blob.label,
+                blob.confidence,
+                tx,
+                ty,
+                "reach_or_look",
+                "opencv",
+                summary,
+                blob.distance_m,
+            )
         if info.motion_score > 0.10:
             return Recognition("motion", clamp(info.motion_score * 4.0, 0.0, 1.0), 0.0, 0.0, "orient", "opencv", "motion detected")
         if info.brightness < 0.18:
@@ -448,12 +491,13 @@ def encode_jpeg_b64(frame_bgr: np.ndarray, quality: int = 70, max_side: int = 76
 
 
 def perception_json_prompt(opencv_guess: Recognition) -> str:
+    distance = "unknown" if opencv_guess.distance_m is None else f"{opencv_guess.distance_m:.2f} m"
     return (
         "You are the perception model for a simulated humanoid robot. "
         "Return only compact JSON with keys: label, confidence, target_x, target_y, action_hint, summary. "
         "target_x and target_y must be -1..1 image coordinates, or null. "
         "action_hint should be one of idle, look_at, reach_or_look, orient, avoid. "
-        f"OpenCV local guess: {opencv_guess.label}, confidence {opencv_guess.confidence:.2f}."
+        f"OpenCV local guess: {opencv_guess.label}, confidence {opencv_guess.confidence:.2f}, distance {distance}."
     )
 
 
@@ -636,7 +680,7 @@ class ActionGenerator:
         neck_yaw = math.radians(32.0) * target_x * confidence
         neck_pitch = math.radians(-18.0) * target_y * confidence
 
-        if rec.action_hint == "avoid":
+        if rec.action_hint == "avoid" or (rec.distance_m is not None and rec.distance_m < 0.25):
             return RobotCommand(
                 neck_yaw=-neck_yaw,
                 neck_pitch=math.radians(10.0),
