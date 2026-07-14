@@ -448,6 +448,8 @@ def camera_worker_main(shared_state, width: int, height: int) -> None:
                     ok, frame_bgr = webcam.read()
                     if not ok:
                         error = f"Webcam {camera_index} opened but returned no frame."
+                    elif frame_bgr.shape[1] != width or frame_bgr.shape[0] != height:
+                        frame_bgr = cv2.resize(frame_bgr, (width, height), interpolation=cv2.INTER_AREA)
             else:
                 if webcam is not None:
                     webcam.release()
