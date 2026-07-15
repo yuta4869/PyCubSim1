@@ -44,6 +44,8 @@ DEFAULT_UPDATE_HZ = 60.0
 VISION_RGB_WINDOW = "iCub vision RGB"
 VISION_DEPTH_WINDOW = "iCub vision depth"
 ROBOT_BASE_POSITION = [0.0, 0.0, 0.65]
+DEFAULT_ACTION_MODE = 3
+GROUND_COLOR = [0.78, 0.80, 0.82, 1.0]
 
 
 CAMERA_DEFAULTS = {
@@ -64,7 +66,7 @@ MANUAL_JOINTS_DEG = {
     "neck_pitch": 0.0,
     "neck_roll": 0.0,
     "neck_yaw": 0.0,
-    "eyes_tilt": -25.0,
+    "eyes_tilt": -28.0,
     "r_shoulder_pitch": -35.0,
     "r_shoulder_roll": 32.0,
     "r_shoulder_yaw": 4.0,
@@ -191,10 +193,39 @@ def apply_joint_targets(
 
 
 def reset_pose(robot_id: int, joints: dict[str, int]) -> None:
+    for joint_id in joints.values():
+        if p.getJointInfo(robot_id, joint_id)[2] == p.JOINT_FIXED:
+            continue
+        p.resetJointState(robot_id, joint_id, 0.0)
     for name, deg in MANUAL_JOINTS_DEG.items():
         joint_id = joints.get(name)
         if joint_id is not None:
             p.resetJointState(robot_id, joint_id, math.radians(deg))
+
+
+def hold_current_pose(
+    robot_id: int,
+    joints: dict[str, int],
+    limits: dict[str, tuple[float, float]],
+) -> None:
+    targets = {
+        name: p.getJointState(robot_id, joint_id)[0]
+        for name, joint_id in joints.items()
+        if p.getJointInfo(robot_id, joint_id)[2] != p.JOINT_FIXED
+    }
+    apply_joint_targets(robot_id, joints, limits, targets, velocity=2.75, force=12.0)
+
+
+def load_ground_plane(physics_client_id: int = 0) -> int:
+    plane_id = p.loadURDF("plane.urdf", physicsClientId=physics_client_id)
+    p.changeVisualShape(
+        plane_id,
+        -1,
+        rgbaColor=GROUND_COLOR,
+        textureUniqueId=-1,
+        physicsClientId=physics_client_id,
+    )
+    return plane_id
 
 
 def add_vision_scene(physics_client_id: int = 0) -> dict[str, int]:
@@ -459,7 +490,7 @@ def camera_worker_main(shared_state, width: int, height: int) -> None:
     ) = shared_state
     client_id = p.connect(p.DIRECT)
     p.setAdditionalSearchPath(pybullet_data.getDataPath(), physicsClientId=client_id)
-    p.loadURDF("plane.urdf", physicsClientId=client_id)
+    load_ground_plane(client_id)
     scene_bodies = add_vision_scene(client_id)
     last_scene_selection = (-1, -1)
     webcam = None
@@ -905,7 +936,7 @@ class SimVisionController:
         initial_source = 2 if args.show_sensor_camera else 0
         self.source_buttons = DebugButtonGroup("vision source", self.SOURCE_LABELS, initial_source)
         self.recognizer_buttons = DebugButtonGroup("vision recognizer", self.RECOGNIZER_LABELS, 0)
-        self.action_buttons = DebugButtonGroup("vision action", self.ACTION_LABELS, 1)
+        self.action_buttons = DebugButtonGroup("vision action", self.ACTION_LABELS, DEFAULT_ACTION_MODE)
         self.preview_buttons = DebugButtonGroup("vision preview", self.PREVIEW_LABELS, int(args.show_vision_debug))
         self.capture_worker = None
         self.organizer = OpenCVOrganizer()
@@ -922,7 +953,7 @@ class SimVisionController:
         self.last_packet = None
         self.current_source_mode = 0
         self.current_recognizer_mode = 0
-        self.current_action_mode = 1
+        self.current_action_mode = DEFAULT_ACTION_MODE
         self.current_preview_mode = int(args.show_vision_debug)
         self.current_scene = (1, 1)
         self.vision_active = True
@@ -1302,7 +1333,7 @@ def main() -> None:
     p.setGravity(0.0, 0.0, -9.81)
     p.setTimeStep(dt_s)
 
-    p.loadURDF("plane.urdf")
+    load_ground_plane()
     scene_bodies = add_vision_scene()
     scene_table_mode = 1
     scene_object_mode = 1
@@ -1317,6 +1348,7 @@ def main() -> None:
     limits = {name: joint_limits(robot_id, joint_id) for name, joint_id in joints.items()}
     links = link_name_map(robot_id)
     reset_pose(robot_id, joints)
+    hold_current_pose(robot_id, joints, limits)
 
     camera_sliders = add_camera_controls()
     behavior_sliders = add_behavior_controls()
@@ -1394,6 +1426,7 @@ def main() -> None:
 
             if reset_requested:
                 reset_pose(robot_id, joints)
+                hold_current_pose(robot_id, joints, limits)
 
             base_tilt = behavior_values["base_tilt"]
             if abs(base_tilt - previous_base_tilt) > 1e-4:

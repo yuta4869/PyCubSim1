@@ -2,14 +2,19 @@ import math
 import sys
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
+import icub_pybullet
 import numpy as np
 import pybullet as p
+import pybullet_data
 
 from icub_pybullet.examples.interactive_control_panel import (
     AsyncVLMWorker,
+    DEFAULT_ACTION_MODE,
     MANUAL_JOINTS_DEG,
+    ROBOT_BASE_POSITION,
     RandomBehavior,
     SCENE_HIDDEN_POSITION,
     SCENE_OBJECTS,
@@ -20,7 +25,12 @@ from icub_pybullet.examples.interactive_control_panel import (
     add_vision_scene,
     behavior_targets,
     compose_joint_targets,
+    hold_current_pose,
+    joint_limits,
+    joint_name_map,
+    load_ground_plane,
     parse_args,
+    reset_pose,
     set_vision_scene,
 )
 from icub_pybullet.examples.vision_action_pipeline import (
@@ -40,6 +50,7 @@ class ControlLogicTests(unittest.TestCase):
         self.assertEqual(args.urdf, "full")
         self.assertTrue(args.show_sensor_camera)
         self.assertTrue(args.real_time)
+        self.assertEqual(DEFAULT_ACTION_MODE, 3)
 
     def test_every_behavior_mode_returns_finite_targets(self) -> None:
         random_behavior = RandomBehavior(7)
@@ -92,6 +103,38 @@ class ControlLogicTests(unittest.TestCase):
             set_vision_scene(bodies, 0, 0, client_id)
             table_position = p.getBasePositionAndOrientation(bodies["table"], physicsClientId=client_id)[0]
             self.assertEqual(tuple(table_position), tuple(SCENE_HIDDEN_POSITION))
+        finally:
+            p.disconnect(client_id)
+
+    def test_full_model_uncommanded_joints_remain_stable(self) -> None:
+        client_id = p.connect(p.DIRECT)
+        try:
+            p.setAdditionalSearchPath(pybullet_data.getDataPath(), physicsClientId=client_id)
+            p.setGravity(0.0, 0.0, -9.81, physicsClientId=client_id)
+            p.setTimeStep(1.0 / 60.0, physicsClientId=client_id)
+            load_ground_plane(client_id)
+            urdf = Path(icub_pybullet.__file__).resolve().parent / "iCub" / "full.urdf"
+            robot_id = p.loadURDF(
+                str(urdf),
+                ROBOT_BASE_POSITION,
+                useFixedBase=True,
+                physicsClientId=client_id,
+            )
+            joints = joint_name_map(robot_id)
+            limits = {name: joint_limits(robot_id, joint_id) for name, joint_id in joints.items()}
+            reset_pose(robot_id, joints)
+            hold_current_pose(robot_id, joints, limits)
+
+            for _ in range(600):
+                p.stepSimulation(physicsClientId=client_id)
+
+            hand_states = [
+                p.getJointState(robot_id, joint_id, physicsClientId=client_id)
+                for name, joint_id in joints.items()
+                if "_hand_" in name
+            ]
+            self.assertLess(max(abs(math.degrees(state[0])) for state in hand_states), 1.0)
+            self.assertLess(max(abs(math.degrees(state[1])) for state in hand_states), 1.5)
         finally:
             p.disconnect(client_id)
 
@@ -179,6 +222,8 @@ class ControlLogicTests(unittest.TestCase):
             self.assertGreater(np.count_nonzero(furnished.depth_m < 4.95), 0)
             difference = abs(furnished.frame_bgr.astype(float) - empty.frame_bgr.astype(float)).mean()
             self.assertGreater(difference, 2.0)
+            empty_info = OpenCVOrganizer().organize(empty)
+            self.assertEqual(empty_info.color_blobs, [])
         finally:
             worker.close()
 

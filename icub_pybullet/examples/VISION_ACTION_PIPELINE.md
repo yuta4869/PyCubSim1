@@ -14,6 +14,8 @@ Everything is controlled from the Sim's left-side Debug Parameters panel.
 
 The Sim starts with `vision source: synthetic eye` and `vision preview: on`, so the RGB and
 metric Depth windows open automatically. Use `--no-show-sensor-camera` to start without them.
+`vision action: none` is the startup default: recognition and previews run, but perception does not
+move the robot until `reactive`, `social`, or `reach` is selected.
 
 The `Robotics Control > Physics Server` tree is a PyBullet internal menu. It is not the pyCub control UI.
 
@@ -49,6 +51,9 @@ The behavior model creates the base joint pose. A selected vision action overlay
 it owns: `reactive` owns the neck and torso, while `social` and `reach` also own the arm joints.
 Selecting `vision action: none`, `vision source: off`, or random behavior clears that overlay and
 immediately restores the selected behavior pose.
+
+The full model contains many finger, leg, and eye joints that are not exposed as manual sliders.
+They are held at their neutral pose so gravity cannot make the fingers curl or jitter on startup.
 
 ## Vision And VLM Flow
 
@@ -125,8 +130,10 @@ Then click:
 Click `vision source: synthetic eye` and keep `vision preview: on` selected. The RGB and metric Depth
 windows use the same rendered frame. The default scene uses the official pyCub table mesh and a red
 ball. Use the `scene table` and `scene object` buttons to select an empty scene, one target, or all
-targets; the main Sim and synthetic-eye render update together. The default `eyes_tilt` is -25 degrees
-so the table and object are visible without tilting the robot's whole head.
+targets; the main Sim and synthetic-eye render update together. The default `eyes_tilt` is -28 degrees
+so the table and object are visible without tilting the robot's whole head. The ground is neutral gray
+instead of the PyBullet blue checker texture, because the OpenCV color detector would otherwise treat
+the floor itself as a high-confidence blue object.
 
 The full official robot with true eye links is now the default. For the lighter simplified model:
 
