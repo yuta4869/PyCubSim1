@@ -315,6 +315,24 @@ def set_vision_scene(
         )
 
 
+def read_debug_parameter(parameter_id: int, fallback: float) -> float:
+    if parameter_id < 0:
+        return float(fallback)
+    try:
+        return float(p.readUserDebugParameter(parameter_id))
+    except p.error:
+        return float(fallback)
+
+
+def remove_debug_item(item_id: int) -> None:
+    if item_id < 0:
+        return
+    try:
+        p.removeUserDebugItem(item_id)
+    except p.error:
+        pass
+
+
 def add_camera_controls() -> dict[str, int]:
     return {
         "distance": p.addUserDebugParameter("camera distance", 0.6, 5.0, CAMERA_DEFAULTS["distance"]),
@@ -334,11 +352,14 @@ class DebugButtonGroup:
             value: p.addUserDebugParameter(f"{title}: {label}", 1.0, 0.0, 0.0)
             for value, label in labels.items()
         }
-        self.last_values = {value: p.readUserDebugParameter(button_id) for value, button_id in self.button_ids.items()}
+        self.last_values = {
+            value: read_debug_parameter(button_id, 0.0)
+            for value, button_id in self.button_ids.items()
+        }
 
     def update(self) -> int:
         for value, button_id in self.button_ids.items():
-            current = p.readUserDebugParameter(button_id)
+            current = read_debug_parameter(button_id, self.last_values[value])
             if current != self.last_values[value]:
                 self.selected = value
                 self.last_values[value] = current
@@ -348,10 +369,10 @@ class DebugButtonGroup:
 class DebugTrigger:
     def __init__(self, label: str) -> None:
         self.button_id = p.addUserDebugParameter(label, 1.0, 0.0, 0.0)
-        self.last_value = p.readUserDebugParameter(self.button_id)
+        self.last_value = read_debug_parameter(self.button_id, 0.0)
 
     def fired(self) -> bool:
-        current = p.readUserDebugParameter(self.button_id)
+        current = read_debug_parameter(self.button_id, self.last_value)
         changed = current != self.last_value
         self.last_value = current
         return changed
@@ -381,8 +402,11 @@ def add_joint_controls(robot_id: int, joints: dict[str, int]) -> dict[str, int]:
     return sliders
 
 
-def read_values(sliders: dict[str, int]) -> dict[str, float]:
-    return {name: float(p.readUserDebugParameter(slider_id)) for name, slider_id in sliders.items()}
+def read_values(sliders: dict[str, int], previous: dict[str, float]) -> dict[str, float]:
+    return {
+        name: read_debug_parameter(slider_id, previous.get(name, 0.0))
+        for name, slider_id in sliders.items()
+    }
 
 
 def values_changed(previous: dict[str, float], current: dict[str, float], tolerance: float = 1e-4) -> bool:
@@ -400,6 +424,98 @@ def apply_camera(robot_id: int, joints: dict[str, int], camera: dict[str, float]
         cameraPitch=camera["pitch"],
         cameraTargetPosition=target,
     )
+
+
+def debug_camera_state(fallback: dict[str, float]) -> dict[str, float]:
+    camera = dict(fallback)
+    try:
+        debug_camera = p.getDebugVisualizerCamera()
+    except p.error:
+        return camera
+    if len(debug_camera) < 12:
+        return camera
+    target = debug_camera[11]
+    camera.update(
+        {
+            "distance": float(debug_camera[10]),
+            "yaw": float(debug_camera[8]),
+            "pitch": float(debug_camera[9]),
+            "target_x": float(target[0]),
+            "target_y": float(target[1]),
+            "target_z": float(target[2]),
+        }
+    )
+    return camera
+
+
+def pan_camera_state(
+    camera: dict[str, float],
+    delta_x: float,
+    delta_y: float,
+    forward: tuple[float, float, float],
+    up: tuple[float, float, float],
+) -> dict[str, float]:
+    forward_vector = np.asarray(forward, dtype=float)
+    up_vector = np.asarray(up, dtype=float)
+    right_vector = np.cross(forward_vector, up_vector)
+    right_norm = float(np.linalg.norm(right_vector))
+    up_norm = float(np.linalg.norm(up_vector))
+    if right_norm < 1e-8 or up_norm < 1e-8:
+        return dict(camera)
+    right_vector /= right_norm
+    up_vector /= up_norm
+    scale = max(0.0005, camera["distance"] * 0.0015)
+    shift = -right_vector * delta_x * scale + up_vector * delta_y * scale
+    result = dict(camera)
+    result["target_x"] += float(shift[0])
+    result["target_y"] += float(shift[1])
+    result["target_z"] += float(shift[2])
+    return result
+
+
+class PointerCameraController:
+    def __init__(self) -> None:
+        self.primary_down = False
+        self.last_position: tuple[float, float] | None = None
+
+    def update(self, camera: dict[str, float]) -> dict[str, float]:
+        try:
+            events = p.getMouseEvents()
+            keys = p.getKeyboardEvents()
+        except p.error:
+            return dict(camera)
+
+        shift_down = bool(keys.get(p.B3G_SHIFT, 0) & (p.KEY_IS_DOWN | p.KEY_WAS_TRIGGERED))
+        current = debug_camera_state(camera)
+        for event in events:
+            event_type, mouse_x, mouse_y, button_index, button_state = event
+            position = (float(mouse_x), float(mouse_y))
+            if event_type == 2 and button_index == 0:
+                if button_state & (p.KEY_WAS_TRIGGERED | p.KEY_IS_DOWN):
+                    self.primary_down = True
+                    self.last_position = position
+                if button_state & p.KEY_WAS_RELEASED:
+                    self.primary_down = False
+                    self.last_position = None
+                continue
+            if event_type != 1 or not self.primary_down:
+                continue
+            if self.last_position is not None and shift_down:
+                delta_x = position[0] - self.last_position[0]
+                delta_y = position[1] - self.last_position[1]
+                try:
+                    debug_camera = p.getDebugVisualizerCamera()
+                    current = pan_camera_state(current, delta_x, delta_y, debug_camera[5], debug_camera[4])
+                    p.resetDebugVisualizerCamera(
+                        cameraDistance=current["distance"],
+                        cameraYaw=current["yaw"],
+                        cameraPitch=current["pitch"],
+                        cameraTargetPosition=[current["target_x"], current["target_y"], current["target_z"]],
+                    )
+                except p.error:
+                    return current
+            self.last_position = position
+        return debug_camera_state(current)
 
 
 def rotation_matrix(quat: tuple[float, float, float, float]) -> np.ndarray:
@@ -1300,6 +1416,8 @@ def parse_args() -> argparse.Namespace:
         help="Start with the synthetic eye source and RGB/depth preview selected (default: enabled).",
     )
     parser.add_argument("--sensor-eye", choices=["l_eye", "r_eye"], default="l_eye")
+    parser.add_argument("--mouse-move-sensitivity", type=float, default=0.4)
+    parser.add_argument("--mouse-wheel-sensitivity", type=float, default=0.03)
     parser.add_argument("--camera-every", type=int, default=4, help="Poll changed PyBullet view controls every N steps.")
     parser.add_argument("--control-every", type=int, default=12, help="Poll behavior and vision controls every N steps.")
     parser.add_argument("--random-seed", type=int, default=7)
@@ -1317,6 +1435,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ollama-auto-start", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--max-runtime-s", type=float, default=0.0, help="0 runs until the Sim window is closed.")
     parser.add_argument("--smoke-test-switches", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--smoke-remove-debug-controls", action="store_true", help=argparse.SUPPRESS)
     return parser.parse_args()
 
 
@@ -1326,7 +1445,11 @@ def main() -> None:
     root = Path(icub_pybullet.__file__).resolve().parent
     urdf_path = root / "iCub" / f"{args.urdf}.urdf"
 
-    p.connect(p.GUI)
+    mouse_move = clamp(args.mouse_move_sensitivity, 0.05, 2.0)
+    mouse_wheel = clamp(args.mouse_wheel_sensitivity, 0.001, 0.2)
+    gui_options = f"--mouse_move_multiplier={mouse_move:.4f} --mouse_wheel_multiplier={mouse_wheel:.4f}"
+    if p.connect(p.GUI, options=gui_options) < 0:
+        raise RuntimeError("Could not open the PyBullet GUI.")
     p.configureDebugVisualizer(p.COV_ENABLE_RENDERING, 0)
     p.setAdditionalSearchPath(pybullet_data.getDataPath())
     p.configureDebugVisualizer(p.COV_ENABLE_GUI, 1)
@@ -1349,6 +1472,7 @@ def main() -> None:
     links = link_name_map(robot_id)
     reset_pose(robot_id, joints)
     hold_current_pose(robot_id, joints, limits)
+    p.configureDebugVisualizer(p.COV_ENABLE_RENDERING, 1)
 
     camera_sliders = add_camera_controls()
     behavior_sliders = add_behavior_controls()
@@ -1358,8 +1482,9 @@ def main() -> None:
     scene_table_buttons = DebugButtonGroup("scene table", SCENE_TABLE_LABELS, scene_table_mode)
     scene_object_buttons = DebugButtonGroup("scene object", SCENE_OBJECT_LABELS, scene_object_mode)
     vision_controller = SimVisionController(args)
-    p.configureDebugVisualizer(p.COV_ENABLE_RENDERING, 1)
     camera_values = dict(CAMERA_DEFAULTS)
+    camera_slider_values = dict(CAMERA_DEFAULTS)
+    pointer_camera = PointerCameraController()
     behavior_values = {"speed": 1.0, "intensity": 0.4, "base_tilt": 0.0}
     joint_values = dict(MANUAL_JOINTS_DEG)
     mode = args.initial_mode
@@ -1370,6 +1495,7 @@ def main() -> None:
     print(f"URDF: {urdf_path}")
     print("Behavior modes:", ", ".join(f"{k}={v}" for k, v in BEHAVIOR_LABELS.items()))
     print("Use the PyBullet debug sliders on the left side of the GUI.")
+    print("Camera: Option/Control + drag to orbit, Shift + drag to pan, two-finger scroll to zoom.")
 
     previous_base_tilt = 0.0
     random_behavior = RandomBehavior(args.random_seed)
@@ -1379,9 +1505,14 @@ def main() -> None:
     simulation_started_s = time.perf_counter()
     control_elapsed_s = 0.0
     last_smoke_phase = -1
+    debug_controls_removed = False
     try:
         while p.isConnected():
             t_s = time.perf_counter() - simulation_started_s
+            if args.smoke_remove_debug_controls and not debug_controls_removed and t_s >= 1.0:
+                p.removeAllUserDebugItems()
+                debug_controls_removed = True
+                print("[smoke] removed all Debug Parameters")
             control_due = step % max(1, args.control_every) == 0
             mode_changed = False
             reset_requested = False
@@ -1408,13 +1539,13 @@ def main() -> None:
                 mode = new_mode
                 if mode_changed and mode == 5:
                     random_behavior.reset()
-                behavior_values = read_values(behavior_sliders)
+                behavior_values = read_values(behavior_sliders, behavior_values)
                 if mode == 0:
-                    joint_values = read_values(joint_sliders)
+                    joint_values = read_values(joint_sliders, joint_values)
                 reset_requested = reset_trigger.fired()
                 if reset_requested and mode == 0:
                     for slider_id in joint_sliders.values():
-                        p.removeUserDebugItem(slider_id)
+                        remove_debug_item(slider_id)
                     joint_sliders = add_joint_controls(robot_id, joints)
                     joint_values = dict(MANUAL_JOINTS_DEG)
                 new_scene_table_mode = scene_table_buttons.update()
@@ -1439,10 +1570,19 @@ def main() -> None:
                 previous_base_tilt = base_tilt
 
             if step % max(1, args.camera_every) == 0:
-                new_camera_values = read_values(camera_sliders)
-                if values_changed(camera_values, new_camera_values) or new_camera_values["follow_head"] >= 0.5:
-                    apply_camera(robot_id, joints, new_camera_values)
-                camera_values = new_camera_values
+                camera_values = pointer_camera.update(camera_values)
+                new_slider_values = read_values(camera_sliders, camera_slider_values)
+                changed_camera_fields = {
+                    name
+                    for name, value in new_slider_values.items()
+                    if abs(value - camera_slider_values.get(name, value)) > 1e-4
+                }
+                for name in changed_camera_fields - {"follow_head"}:
+                    camera_values[name] = new_slider_values[name]
+                camera_values["follow_head"] = new_slider_values["follow_head"]
+                if changed_camera_fields or camera_values["follow_head"] >= 0.5:
+                    apply_camera(robot_id, joints, camera_values)
+                camera_slider_values = new_slider_values
 
             vision_controller.update(
                 robot_id,

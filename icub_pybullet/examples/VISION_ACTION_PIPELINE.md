@@ -47,6 +47,16 @@ The `Robotics Control > Physics Server` tree is a PyBullet internal menu. It is 
 
 The usual camera and joint controls are also in the same Debug Parameters panel.
 
+Mouse and trackpad camera controls:
+
+- `Option`/`Control` + primary-button drag: orbit.
+- `Shift` + primary-button drag: pan.
+- Two-finger scroll or mouse wheel: zoom.
+
+Pointer movement is read back from the real PyBullet camera. Changing a camera slider therefore
+updates only that field instead of restoring every old slider value. Use
+`--mouse-move-sensitivity 0.4` and `--mouse-wheel-sensitivity 0.03` to tune the startup sensitivity.
+
 The behavior model creates the base joint pose. A selected vision action overlays only the joints
 it owns: `reactive` owns the neck and torso, while `social` and `reach` also own the arm joints.
 Selecting `vision action: none`, `vision source: off`, or random behavior clears that overlay and
@@ -185,3 +195,7 @@ Run control and camera-state regression tests with:
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+If PyBullet temporarily reports `Failed to read parameter`, the Sim keeps the previous control value
+and continues. This can occur on macOS while the same-thread OpenGL GUI is creating or removing Debug
+Parameters; it is no longer treated as a fatal simulator error.

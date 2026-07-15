@@ -13,6 +13,8 @@ import pybullet_data
 from icub_pybullet.examples.interactive_control_panel import (
     AsyncVLMWorker,
     DEFAULT_ACTION_MODE,
+    DebugButtonGroup,
+    DebugTrigger,
     MANUAL_JOINTS_DEG,
     ROBOT_BASE_POSITION,
     RandomBehavior,
@@ -30,6 +32,8 @@ from icub_pybullet.examples.interactive_control_panel import (
     joint_name_map,
     load_ground_plane,
     parse_args,
+    pan_camera_state,
+    read_values,
     reset_pose,
     set_vision_scene,
 )
@@ -51,6 +55,34 @@ class ControlLogicTests(unittest.TestCase):
         self.assertTrue(args.show_sensor_camera)
         self.assertTrue(args.real_time)
         self.assertEqual(DEFAULT_ACTION_MODE, 3)
+        self.assertEqual(args.mouse_move_sensitivity, 0.4)
+        self.assertEqual(args.mouse_wheel_sensitivity, 0.03)
+
+    def test_debug_controls_keep_previous_values_when_gui_parameters_are_unavailable(self) -> None:
+        client_id = p.connect(p.DIRECT)
+        try:
+            buttons = DebugButtonGroup("test", {0: "off", 1: "on"}, 1)
+            trigger = DebugTrigger("test trigger")
+            self.assertEqual(buttons.update(), 1)
+            self.assertFalse(trigger.fired())
+            self.assertEqual(read_values({"value": -1}, {"value": 2.5}), {"value": 2.5})
+        finally:
+            p.disconnect(client_id)
+
+    def test_trackpad_pan_moves_only_camera_target(self) -> None:
+        camera = {
+            "distance": 2.0,
+            "yaw": 0.0,
+            "pitch": 0.0,
+            "target_x": 0.0,
+            "target_y": 0.0,
+            "target_z": 0.0,
+            "follow_head": 0.0,
+        }
+        moved = pan_camera_state(camera, 100.0, -50.0, (1.0, 0.0, 0.0), (0.0, 0.0, 1.0))
+        self.assertEqual(moved["distance"], camera["distance"])
+        self.assertNotEqual(moved["target_y"], camera["target_y"])
+        self.assertNotEqual(moved["target_z"], camera["target_z"])
 
     def test_every_behavior_mode_returns_finite_targets(self) -> None:
         random_behavior = RandomBehavior(7)

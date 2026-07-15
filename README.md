@@ -3,6 +3,45 @@ pyCub is iCub humanoid robot simulator written in Python. It uses PyBullet for s
 
 [![iCub Robot](docs/documentation/images/icub.png)](https://rustlluk.github.io/pycub)
 
+## PyCubSim1 Integrated Simulator
+
+This fork adds a single-window PyBullet control center with behavior selection, scene presets,
+synthetic iCub RGB/depth vision, Mac webcam input, OpenCV recognition, local/API VLM selection,
+and vision-driven actions.
+
+### Quick Start on macOS
+
+```bash
+conda activate pycub310
+cd /Users/yuta/research/pyCub
+python icub_pybullet/examples/interactive_control_panel.py
+```
+
+The simulator starts in a stable manual pose with the synthetic RGB/depth previews enabled and
+`vision action: none`. Recognition can run without moving the robot. Click `vision action: reactive`,
+`social`, or `reach` in the left Debug Parameters panel only when perception should control motion.
+
+### Mouse and Trackpad Camera
+
+- Option/Control + primary-button drag: orbit the camera.
+- Shift + primary-button drag: pan the camera target.
+- Two-finger scroll or mouse wheel: zoom.
+- Click buttons and move sliders in the left panel to change behaviors, scenes, vision, and joints.
+
+Mouse/trackpad camera movement and camera sliders can be mixed. Moving one slider changes only that
+camera field, so it no longer resets a view established with the trackpad. Sensitivity can be adjusted
+at startup with `--mouse-move-sensitivity` and `--mouse-wheel-sensitivity`.
+
+The control panel tolerates transient or removed PyBullet Debug Parameter IDs instead of terminating
+with `pybullet.error: Failed to read parameter`. Closing the Sim window also shuts the workers down.
+
+See [VISION_ACTION_PIPELINE.md](icub_pybullet/examples/VISION_ACTION_PIPELINE.md) for every control,
+VLM setup, performance options, and troubleshooting. Run regression tests with:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
 ## Installation  
 - Requires python3.10 to 3.12
   - newer python versions are now not supported due to incompatible with some dependencies 
